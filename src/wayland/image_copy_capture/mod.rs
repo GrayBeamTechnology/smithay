@@ -309,6 +309,28 @@ impl SessionRef {
     pub fn user_data(&self) -> &UserDataMap {
         &self.user_data
     }
+
+    /// Remove completed or dead frames from the active frames list.
+    ///
+    /// Frames that have been marked as ready or failed, or whose Wayland
+    /// object is no longer alive, are removed. This releases the
+    /// `WlBuffer` reference held by each `FrameRef`, allowing the
+    /// client's backing memory (e.g. memfd) to be freed.
+    ///
+    /// Compositors should call this periodically (e.g. during their
+    /// refresh cycle) to prevent unbounded accumulation of completed
+    /// frames.
+    pub fn prune_completed_frames(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.active_frames.retain(|frame| {
+            if !frame.obj.is_alive() {
+                return false;
+            }
+            let frame_inner = frame.inner.lock().unwrap();
+            // Keep the frame only if it hasn't been completed
+            !frame_inner.ready && frame_inner.failed.is_none()
+        });
+    }
 }
 
 /// An owned capture session.
@@ -523,6 +545,20 @@ impl CursorSessionRef {
     /// Access the [`UserDataMap`] for storing compositor-specific session data.
     pub fn user_data(&self) -> &UserDataMap {
         &self.user_data
+    }
+
+    /// Remove completed or dead frames from the active frames list.
+    ///
+    /// See [`SessionRef::prune_completed_frames`] for details.
+    pub fn prune_completed_frames(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.active_frames.retain(|frame| {
+            if !frame.obj.is_alive() {
+                return false;
+            }
+            let frame_inner = frame.inner.lock().unwrap();
+            !frame_inner.ready && frame_inner.failed.is_none()
+        });
     }
 }
 
@@ -933,10 +969,25 @@ impl ImageCopyCaptureState {
         &self.cursor_sessions
     }
 
-    /// Clean up dead sessions.
+    /// Clean up dead sessions and prune completed frames from live sessions.
+    ///
+    /// This removes sessions whose Wayland object is no longer alive, and
+    /// for each remaining session, removes frames that have been completed
+    /// (ready or failed) or whose Wayland object has been destroyed. This
+    /// releases the `WlBuffer` references held by completed frames, allowing
+    /// the client's backing memory (e.g. memfd) to be freed.
+    ///
+    /// Compositors should call this periodically (e.g. during their refresh
+    /// cycle) to prevent unbounded memory growth from accumulated frames.
     pub fn cleanup(&mut self) {
         self.sessions.retain(|s| s.alive());
         self.cursor_sessions.retain(|s| s.alive());
+        for session in &self.sessions {
+            session.prune_completed_frames();
+        }
+        for session in &self.cursor_sessions {
+            session.prune_completed_frames();
+        }
     }
 }
 
